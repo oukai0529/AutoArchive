@@ -1,141 +1,206 @@
+"""Core encryption packer for AutoArchive v2.0 (7-Zip AES-256 + optional split volumes)."""
+
+from __future__ import annotations
+
 import os
-import subprocess
 import secrets
 import string
-import hashlib
-import json
+import subprocess
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
 import cloud_sync
-import config_manager # <--- 引入新管家
+import config_manager
+import vault
 
-# ================= 配置区域 =================
-# 动态获取 7z 路径
-SEVEN_ZIP_PATH = config_manager.get_7z_path()
+LogFn = Callable[[str], None]
 
-# 压缩包存放的目录
-OUTPUT_DIR = "output_archives"
-# 密码本存放路径
-DB_FILE = "local_keys_db.json"
-# ===========================================
 
-# ... (后面的代码不用动)
+@dataclass
+class ArchiveResult:
+    success: bool
+    archive_path: str = ""
+    archive_name: str = ""
+    original_name: str = ""
+    md5: str = ""
+    sha256: str = ""
+    password: str = ""
+    size_bytes: int = 0
+    is_split: bool = False
+    volumes: list[str] = field(default_factory=list)
+    cloud_synced: bool = False
+    error: str = ""
 
-def generate_password(length=16):
-    """生成一个高强度的随机密码"""
-    alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
-    return ''.join(secrets.choice(alphabet) for i in range(length))
 
-def calculate_file_hash(filepath):
-    """计算文件的 MD5 校验码（用于后续验证身份）"""
-    hash_md5 = hashlib.md5()
-    with open(filepath, "rb") as f:
-        for chunk in iter(lambda: f.read(4096), b""):
-            hash_md5.update(chunk)
-    return hash_md5.hexdigest()
+def generate_password(length: int = 20) -> str:
+    """Generate a strong random password without shell-hostile quotes."""
+    alphabet = string.ascii_letters + string.digits + "!@#$%^&*-_=+"
+    return "".join(secrets.choice(alphabet) for _ in range(length))
 
-def archive_folder(source_path):
-    """核心逻辑：压缩文件夹"""
-    
-    # 1. 准备路径和名称
-    if not os.path.exists(source_path):
-        print(f"❌ 错误：找不到文件夹 {source_path}")
-        return
 
-    # 确保输出目录存在
-    if not os.path.exists(OUTPUT_DIR):
-        os.makedirs(OUTPUT_DIR)
+def _subprocess_kwargs() -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"capture_output": True, "text": True}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return kwargs
 
-    folder_name = os.path.basename(source_path.strip(os.sep))
-    # 为了防止文件名泄露内容，我们用时间戳+随机字符重命名压缩包
-    # 比如：archive_20240101_xh8s.7z
+
+def _find_split_volumes(base_archive_path: Path) -> list[Path]:
+    prefix = base_archive_path.name + "."
+    parent = base_archive_path.parent
+    matches = sorted(
+        p for p in parent.iterdir() if p.is_file() and p.name.startswith(prefix) and p.name[len(prefix):].isdigit()
+    )
+    return matches
+
+
+def archive_folder(
+    source_path: str | os.PathLike[str],
+    config: Optional[dict[str, Any]] = None,
+    compression_level: Optional[int] = None,
+    split_size: Optional[str] = None,
+    output_dir: Optional[str | os.PathLike[str]] = None,
+    db_path: Optional[str | os.PathLike[str]] = None,
+    log: LogFn = print,
+) -> ArchiveResult:
+    """Encrypt and pack a folder or single file into a header-encrypted .7z archive."""
+    cfg = config if config is not None else config_manager.load_config()
+    src = Path(source_path)
+
+    if not src.exists():
+        msg = f"找不到目标路径: {src}"
+        log(f"❌ 错误：{msg}")
+        return ArchiveResult(success=False, error=msg)
+
+    seven_zip = config_manager.detect_7z_path(str(cfg.get("seven_zip_path") or ""))
+    if not seven_zip:
+        msg = "未找到 7-Zip 可执行文件，请在设置中指定 7z.exe 路径。"
+        log(f"❌ 错误：{msg}")
+        return ArchiveResult(success=False, error=msg)
+
+    eff_output_dir = (
+        Path(output_dir)
+        if output_dir is not None
+        else config_manager.resolve_app_path(str(cfg.get("output_dir") or "output_archives"))
+    )
+    eff_output_dir.mkdir(parents=True, exist_ok=True)
+
+    eff_level = int(
+        compression_level if compression_level is not None else cfg.get("compression_level", 0)
+    )
+    eff_split = (
+        str(split_size if split_size is not None else cfg.get("split_size") or "").strip().lower()
+    )
+
+    original_name = src.name
     timestamp = int(time.time())
-    random_suffix = secrets.token_hex(2)
-    archive_name = f"archive_{timestamp}_{random_suffix}.7z"
-    output_path = os.path.join(OUTPUT_DIR, archive_name)
+    random_suffix = secrets.token_hex(3)
+    base_archive_name = f"archive_{timestamp}_{random_suffix}.7z"
+    base_archive_path = eff_output_dir / base_archive_name
 
-    # 2. 生成密码
     password = generate_password()
-    print(f"🔑 生成随机密码: {password}")
+    log(f"📦 开始打包: {original_name}")
+    log(f"⚙️ 压缩等级: -mx={eff_level} | 分卷: {eff_split or '不分卷'} | 头部加密: ON")
 
-    # 3. 调用 7-Zip 进行加密压缩
-    # 7z 命令参数解释：
-    # a: 添加到压缩包
-    # -p: 密码
-    # -mhe=on: 开启头部加密（Hide Headers），这样别人连文件名都看不到，只能看到乱码
-    # -mx=0: 压缩等级（0是仅存储不压缩，速度最快；5是正常；9是最大压缩）。
-    #        如果你存视频，建议用 -mx=0，因为视频很难再压缩，这样速度极快。
-    print(f"📦 正在打包 {folder_name} ...")
-    
     cmd = [
-        SEVEN_ZIP_PATH, 
-        'a', 
-        output_path, 
-        source_path, 
-        f'-p{password}', 
-        '-mhe=on',
-        '-mx=0' 
+        seven_zip,
+        "a",
+        str(base_archive_path),
+        str(src),
+        f"-p{password}",
+        "-mhe=on",
+        f"-mx={eff_level}",
     ]
+    if eff_split:
+        cmd.append(f"-v{eff_split}")
 
     try:
-        # 运行命令行，capture_output=True 可以捕获 7zip 的输出，不让他刷屏
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        
-        if result.returncode != 0:
-            print("❌ 7-Zip 报错了：")
-            print(result.stderr)
-            return
-        
-        print(f"✅ 打包成功！文件位于: {output_path}")
+        result = subprocess.run(cmd, **_subprocess_kwargs())
+    except FileNotFoundError as exc:
+        msg = f"无法执行 7-Zip ({seven_zip}): {exc}"
+        log(f"❌ 错误：{msg}")
+        return ArchiveResult(success=False, original_name=original_name, error=msg)
+    except Exception as exc:
+        msg = f"调用 7-Zip 时发生异常: {exc}"
+        log(f"❌ 错误：{msg}")
+        return ArchiveResult(success=False, original_name=original_name, error=msg)
 
-    except FileNotFoundError:
-        print("❌ 错误：找不到 7z.exe，请检查代码顶部的 SEVEN_ZIP_PATH 配置！")
-        return
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or "").strip()
+        log(f"❌ 7-Zip 打包失败: {err}")
+        return ArchiveResult(success=False, original_name=original_name, error=err)
 
-    # 4. 计算生成文件的哈希值 (模拟生成指纹)
-    print("🔍 正在计算文件指纹(MD5)...")
-    file_hash = calculate_file_hash(output_path)
-    print(f"🏷️ 文件指纹: {file_hash}")
+    is_split = False
+    volumes: list[Path] = []
+    if base_archive_path.exists():
+        primary_path = base_archive_path
+        volumes = [base_archive_path]
+    else:
+        volumes = _find_split_volumes(base_archive_path)
+        if not volumes:
+            msg = "7-Zip 执行完成，但未找到输出的压缩包文件。"
+            log(f"❌ {msg}")
+            return ArchiveResult(success=False, original_name=original_name, error=msg)
+        primary_path = volumes[0]
+        is_split = True
 
-    # 5. 保存到本地数据库 (JSON)
-    save_record(folder_name, archive_name, file_hash, password)
+    total_size = sum(v.stat().st_size for v in volumes)
+    archive_name = primary_path.name
+    log(f"✅ 打包成功: {archive_name} ({total_size / (1024 * 1024):.2f} MB, {len(volumes)} 个文件)")
 
-def save_record(original_name, archive_name, md5, password):
-    """将记录同时保存到 GitHub 和 本地"""
-    
-    record = {
+    log("🔍 正在计算文件指纹 (MD5 / SHA-256)...")
+    hashes = vault.calculate_hashes(primary_path)
+    log(f"🏷️ MD5: {hashes['md5']}")
+
+    record: dict[str, Any] = {
         "original_name": original_name,
         "archive_name": archive_name,
-        "md5": md5,
+        "md5": hashes["md5"],
+        "sha256": hashes["sha256"],
         "password": password,
-        "created_at": time.strftime("%Y-%m-%d %H:%M:%S")
+        "size_bytes": total_size,
+        "is_split": is_split,
+        "volumes": [v.name for v in volumes],
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
-    # === 1. 尝试上传到云端 ===
-    print("☁️ 正在呼叫 GitHub...") # 增加一条日志方便调试
-    try:
-        cloud_sync.update_cloud_keys(record)
-    except Exception as e:
-        print(f"❌ 云端同步出错了: {e}")
+    # Always persist locally FIRST so a cloud error can never lose the key
+    vault.append_local_record(record, db_path=db_path)
+    log(f"💾 [本地保险库] 密钥已安全保存至 {vault.get_db_path(db_path).name}")
 
-    # === 2. 本地也留一份（双重保险）===
-    # 读取旧数据
-    data = []
-    if os.path.exists(DB_FILE):
-        with open(DB_FILE, 'r', encoding='utf-8') as f:
-            try:
-                data = json.load(f)
-            except json.JSONDecodeError:
-                data = []
+    cloud_synced = False
+    if config_manager.is_cloud_configured(cfg):
+        try:
+            cloud_sync.update_cloud_keys(
+                record,
+                token=str(cfg.get("github_token") or ""),
+                gist_id=str(cfg.get("gist_id") or ""),
+                filename=str(cfg.get("gist_filename") or "keys_db.json"),
+                log=log,
+            )
+            cloud_synced = True
+        except cloud_sync.CloudSyncError as exc:
+            log(f"⚠️ 云端同步失败（密钥已安全保存在本地，可稍后在保险库手动同步）: {exc}")
+    else:
+        log("ℹ️ 未配置 GitHub Gist，已仅保存到本地保险库。")
 
-    data.append(record)
+    return ArchiveResult(
+        success=True,
+        archive_path=str(primary_path),
+        archive_name=archive_name,
+        original_name=original_name,
+        md5=hashes["md5"],
+        sha256=hashes["sha256"],
+        password=password,
+        size_bytes=total_size,
+        is_split=is_split,
+        volumes=[str(v) for v in volumes],
+        cloud_synced=cloud_synced,
+    )
 
-    # 写入本地
-    with open(DB_FILE, 'w', encoding='utf-8') as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
-    
-    print(f"💾 [本地备份] 密钥已保存到 {DB_FILE}")
-    
+
 if __name__ == "__main__":
-    # 这里我们先手动输入路径测试，后面再做拖拽
-    target = input("👉 请输入你要打包的文件夹路径 (直接拖入文件夹到这里): ").strip('"') # .strip('"') 是为了去除可能的引号
+    target = input("👉 请输入要打包的文件夹或文件路径: ").strip().strip('"')
     archive_folder(target)

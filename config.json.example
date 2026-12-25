@@ -1,0 +1,11 @@
+{
+    "seven_zip_path": "",
+    "github_token": "",
+    "gist_id": "",
+    "gist_filename": "keys_db.json",
+    "output_dir": "output_archives",
+    "restore_dir": "restored_files",
+    "compression_level": 0,
+    "split_size": "",
+    "theme": "Dark"
+}

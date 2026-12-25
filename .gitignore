@@ -1,16 +1,21 @@
-# === 隐私文件 (绝对不传) ===
+# === Privacy & Local Data (NEVER commit) ===
 config.json
 local_keys_db.json
+*.7z
+*.7z.*
 
-# === 垃圾/临时文件 ===
-__pycache__/
-*.pyc
-*.spec
-
-# === 运行产生的数据 ===
+# === Runtime Output ===
 output_archives/
 restored_files/
 
-# === 打包生成的软件 (exe通过Release发，不传代码库) ===
+# === Python & Test Cache ===
+__pycache__/
+*.py[cod]
+.pytest_cache/
+venv/
+.env
+
+# === Packaging Artifacts (published via Releases) ===
 build/
 dist/
+*.spec
